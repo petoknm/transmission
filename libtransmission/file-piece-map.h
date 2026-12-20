@@ -110,6 +110,11 @@ public:
     [[nodiscard]] tr_priority_t file_priority(tr_file_index_t file) const;
     [[nodiscard]] tr_priority_t piece_priority(tr_piece_index_t piece) const;
 
+    [[nodiscard]] bool is_all_normal() const noexcept
+    {
+        return std::empty(priorities_);
+    }
+
 private:
     tr_file_piece_map const* fpm_;
     std::vector<tr_priority_t> priorities_;

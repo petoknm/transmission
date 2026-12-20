@@ -196,12 +196,17 @@ tr_resume::fields_t load_group(tr_variant::Map const& map, tr_torrent* tor)
 
 void save_dnd(tr_variant::Map& map, tr_torrent const* tor)
 {
+    if (tor->all_files_wanted())
+    {
+        return;
+    }
+
     auto const n = tor->file_count();
     auto list = tr_variant::Vector{};
     list.reserve(n);
     for (tr_file_index_t i = 0; i < n; ++i)
     {
-        list.emplace_back(!tr_torrentFile(tor, i).wanted);
+        list.emplace_back(!tor->file_is_wanted(i));
     }
     map.insert_or_assign(TR_KEY_dnd, std::move(list));
 }
@@ -252,12 +257,17 @@ tr_resume::fields_t load_dnd(tr_variant::Map const& map, tr_torrent* tor)
 
 void save_file_priorities(tr_variant::Map& map, tr_torrent const* tor)
 {
+    if (tor->has_default_file_priorities())
+    {
+        return;
+    }
+
     auto const n = tor->file_count();
     auto list = tr_variant::Vector{};
     list.reserve(n);
     for (tr_file_index_t i = 0; i < n; ++i)
     {
-        list.emplace_back(tr_torrentFile(tor, i).priority);
+        list.emplace_back(tor->file_priority(i));
     }
     map.insert_or_assign(TR_KEY_priority, std::move(list));
 }
@@ -442,6 +452,11 @@ tr_resume::fields_t load_name(tr_variant::Map const& map, tr_torrent* tor)
 
 void save_filenames(tr_variant::Map& map, tr_torrent const* tor)
 {
+    if (!tor->has_custom_file_paths())
+    {
+        return;
+    }
+
     auto const n = tor->file_count();
     if (n == 0U || !tor->ensure_files_loaded())
     {
@@ -563,16 +578,19 @@ void save_progress(tr_variant::Map& map, tr_torrent::ResumeHelper const& helper)
 {
     auto prog = tr_variant::Map{ 3 };
 
-    // add the mtimes
+    // add the mtimes (omit when all zero to keep .resume files compact)
     auto const& mtimes = helper.file_mtimes();
-    auto const n = std::size(mtimes);
-    auto l = tr_variant::Vector{};
-    l.reserve(n);
-    for (auto const& mtime : mtimes)
+    if (std::any_of(std::begin(mtimes), std::end(mtimes), [](time_t const t) { return t != 0; }))
     {
-        l.emplace_back(mtime);
+        auto const n = std::size(mtimes);
+        auto l = tr_variant::Vector{};
+        l.reserve(n);
+        for (auto const& mtime : mtimes)
+        {
+            l.emplace_back(mtime);
+        }
+        prog.try_emplace(TR_KEY_mtimes, std::move(l));
     }
-    prog.try_emplace(TR_KEY_mtimes, std::move(l));
 
     // add the 'checked pieces' bitfield
     prog.try_emplace(TR_KEY_pieces, bitfield_to_raw(helper.checked_pieces()));
@@ -710,7 +728,7 @@ tr_resume::fields_t load_progress(tr_variant::Map const& map, tr_torrent* tor, t
         mtimes.resize(n_files);
     }
 
-    helper.load_checked_pieces(checked, std::data(mtimes));
+    helper.load_checked_pieces(checked, std::size(mtimes) == n_files ? std::data(mtimes) : nullptr);
 
     /// COMPLETION
 

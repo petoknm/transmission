@@ -425,6 +425,11 @@ struct tr_torrent
         return files_wanted_.file_wanted(file);
     }
 
+    [[nodiscard]] bool all_files_wanted() const noexcept
+    {
+        return files_wanted_.has_all();
+    }
+
     void init_files_wanted(tr_file_index_t const* files, size_t n_files, bool wanted)
     {
         set_files_wanted(files, n_files, wanted, /*is_bootstrapping*/ true);
@@ -439,8 +444,27 @@ struct tr_torrent
 
     [[nodiscard]] tr_priority_t piece_priority(tr_piece_index_t piece) const
     {
+        if (file_priorities_.is_all_normal())
+        {
+            return TR_PRI_NORMAL;
+        }
         ensure_files_loaded();
         return file_priorities_.piece_priority(piece);
+    }
+
+    [[nodiscard]] bool has_default_file_priorities() const noexcept
+    {
+        return file_priorities_.is_all_normal();
+    }
+
+    [[nodiscard]] tr_priority_t file_priority(tr_file_index_t file) const
+    {
+        return file_priorities_.file_priority(file);
+    }
+
+    [[nodiscard]] bool has_custom_file_paths() const noexcept
+    {
+        return has_custom_file_paths_;
     }
 
     void set_file_priorities(tr_file_index_t const* files, tr_file_index_t file_count, tr_priority_t priority);

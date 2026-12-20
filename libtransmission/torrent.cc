@@ -2868,6 +2868,12 @@ void tr_torrent::ResumeHelper::load_checked_pieces(tr_bitfield const& checked, t
     tor_.checked_pieces_ = checked;
 
     auto const n_files = tor_.file_count();
+    if (tor_.checked_pieces_.has_none())
+    {
+        tor_.file_mtimes_.assign(n_files, 0);
+        return;
+    }
+
     tor_.file_mtimes_.resize(n_files);
 
     for (size_t file = 0; file < n_files; ++file)
@@ -2878,7 +2884,8 @@ void tr_torrent::ResumeHelper::load_checked_pieces(tr_bitfield const& checked, t
         tor_.file_mtimes_[file] = mtime;
 
         // if a file has changed, mark its pieces as unchecked
-        if (mtime == 0 || mtime != mtimes[file])
+        auto const saved_mtime = mtimes != nullptr ? mtimes[file] : time_t{};
+        if (mtime == 0 || mtime != saved_mtime)
         {
             auto const [piece_begin, piece_end] = tor_.piece_span_for_file(file);
             tor_.checked_pieces_.unset_span(piece_begin, piece_end);
