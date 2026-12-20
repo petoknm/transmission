@@ -47,6 +47,10 @@ public:
 
     [[nodiscard]] TR_CONSTEXPR20 piece_span_t piece_span_for_file(tr_file_index_t const file) const noexcept
     {
+        if (file >= std::size(file_pieces_))
+        {
+            return piece_span_t{ 0U, 0U };
+        }
         return file_pieces_[file];
     }
 
@@ -71,8 +75,12 @@ public:
         std::vector<tr_piece_index_t>{}.swap(edge_pieces_);
     }
 
-    [[nodiscard]] TR_CONSTEXPR20 auto byte_span_for_file(tr_file_index_t const file) const
+    [[nodiscard]] TR_CONSTEXPR20 auto byte_span_for_file(tr_file_index_t const file) const noexcept
     {
+        if (file >= std::size(file_bytes_))
+        {
+            return tr_byte_span_t{ 0U, 0U };
+        }
         auto const& span = file_bytes_[file];
         return tr_byte_span_t{ span.begin, span.end };
     }

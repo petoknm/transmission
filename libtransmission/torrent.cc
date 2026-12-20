@@ -2287,9 +2287,16 @@ bool tr_torrent::ensure_pieces_loaded() const
     auto const filename = torrent_file();
     if (!metainfo_.load_pieces_from_file(filename, &error))
     {
-        tr_logAddWarnTor(
-            this,
-            fmt::format("Couldn't reload piece hashes from '{}': {} ({})", filename, error.message(), error.code()));
+        auto msg = fmt::format(
+            fmt::runtime(_("Couldn't read '{path}': {error} ({error_code})")),
+            fmt::arg("path", filename),
+            fmt::arg("error", error.message()),
+            fmt::arg("error_code", error.code()));
+        if (error_.error_type() != TR_STAT_LOCAL_ERROR)
+        {
+            error_.set_local_error(msg);
+        }
+        tr_logAddWarnTor(this, std::move(msg));
         return false;
     }
 
@@ -2315,9 +2322,16 @@ bool tr_torrent::ensure_files_loaded() const
         auto const filename = torrent_file();
         if (!metainfo_.load_files_from_file(filename, &error))
         {
-            tr_logAddWarnTor(
-                this,
-                fmt::format("Couldn't reload file list from '{}': {} ({})", filename, error.message(), error.code()));
+            auto msg = fmt::format(
+                fmt::runtime(_("Couldn't read '{path}': {error} ({error_code})")),
+                fmt::arg("path", filename),
+                fmt::arg("error", error.message()),
+                fmt::arg("error_code", error.code()));
+            if (error_.error_type() != TR_STAT_LOCAL_ERROR)
+            {
+                error_.set_local_error(msg);
+            }
+            tr_logAddWarnTor(this, std::move(msg));
             return false;
         }
     }
@@ -2458,6 +2472,11 @@ void tr_torrent::on_piece_completed(tr_piece_index_t const piece)
     }
 
     // if this piece completes any file, invoke the fileCompleted func for it
+    if (!ensure_files_loaded())
+    {
+        return;
+    }
+
     for (auto [file, file_end] = fpm_.file_span_for_piece(piece); file < file_end; ++file)
     {
         if (has_file(file))

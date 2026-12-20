@@ -511,4 +511,60 @@ TEST_F(TorrentMetainfoTest, renamedFilePreventsUnload)
     tr_torrentRemove(tor, false, nullptr, nullptr);
 }
 
+TEST_F(TorrentMetainfoTest, duplicatePathsRejectedOnFilesReload)
+{
+    auto const path = tr_pathbuf{ LIBTRANSMISSION_TEST_ASSETS_DIR "/dup-files.torrent"sv };
+
+    auto full_error = tr_error{};
+    auto full_tm = tr_torrent_metainfo{};
+    EXPECT_FALSE(full_tm.parse_torrent_file(path, nullptr, &full_error));
+    EXPECT_EQ(EINVAL, full_error.code());
+
+    auto files_error = tr_error{};
+    auto files_tm = tr_torrent_metainfo{};
+    EXPECT_FALSE(files_tm.load_files_from_file(path, &files_error));
+    EXPECT_EQ(EINVAL, files_error.code());
+    EXPECT_EQ(full_error.message(), files_error.message());
+}
+
+TEST_F(TorrentMetainfoTest, missingTorrentFileOnReloadReturnsSafeFallbacks)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    ASSERT_NE(nullptr, tor);
+    EXPECT_FALSE(tor->files_loaded());
+    EXPECT_FALSE(tor->pieces_loaded());
+    EXPECT_FALSE(tor->fpm_loaded());
+
+    // Delete the backing .torrent file on disk to simulate missing/unreadable metadata
+    auto const torrent_path = tor->torrent_file();
+    ASSERT_TRUE(tr_sys_path_remove(torrent_path));
+
+    // All accessors must return safe empty/zero values without crashing
+    EXPECT_TRUE(std::empty(tor->file_subpath(0)));
+    EXPECT_EQ(0U, tor->file_size(0));
+    EXPECT_EQ(tr_sha1_digest_t{}, tor->piece_hash(0));
+
+    auto const piece_span = tor->piece_span_for_file(0);
+    EXPECT_EQ(0U, piece_span.begin);
+    EXPECT_EQ(0U, piece_span.end);
+
+    auto const block_span = tor->block_span_for_file(0);
+    EXPECT_EQ(0U, block_span.begin);
+    EXPECT_EQ(1U, block_span.end);
+
+    auto const empty_fpm = tr_file_piece_map{ tr_block_info{ 0, 0 }, nullptr, 0 };
+    auto const byte_span = empty_fpm.byte_span_for_file(0);
+    EXPECT_EQ(0U, byte_span.begin);
+    EXPECT_EQ(0U, byte_span.end);
+
+    auto const file_offset = tor->file_offset(tor->block_loc(0));
+    EXPECT_EQ(0U, file_offset.index);
+    EXPECT_EQ(0U, file_offset.offset);
+
+    // Local error should be recorded on the torrent
+    EXPECT_EQ(TR_STAT_LOCAL_ERROR, tor->error().error_type());
+
+    tr_torrentRemove(tor, false, nullptr, nullptr);
+}
+
 } // namespace libtransmission::test

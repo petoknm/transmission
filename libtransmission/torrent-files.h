@@ -45,9 +45,13 @@ public:
         return loaded_;
     }
 
-    [[nodiscard]] TR_CONSTEXPR20 uint64_t file_size(tr_file_index_t file_index) const
+    [[nodiscard]] TR_CONSTEXPR20 uint64_t file_size(tr_file_index_t file_index) const noexcept
     {
-        return files_.at(file_index).size_;
+        if (!loaded_ || file_index >= std::size(files_))
+        {
+            return 0U;
+        }
+        return files_[file_index].size_;
     }
 
     [[nodiscard]] constexpr auto total_size() const noexcept
@@ -55,14 +59,23 @@ public:
         return total_size_;
     }
 
-    [[nodiscard]] TR_CONSTEXPR20 std::string const& path(tr_file_index_t file_index) const
+    [[nodiscard]] std::string const& path(tr_file_index_t file_index) const noexcept
     {
-        return files_.at(file_index).path_;
+        static std::string const EmptyPath{};
+        if (!loaded_ || file_index >= std::size(files_))
+        {
+            return EmptyPath;
+        }
+        return files_[file_index].path_;
     }
 
     bool set_path(tr_file_index_t file_index, std::string_view path)
     {
-        return files_.at(file_index).set_path(path);
+        if (!loaded_ || file_index >= std::size(files_))
+        {
+            return false;
+        }
+        return files_[file_index].set_path(path);
     }
 
     void insert_subpath_prefix(std::string_view path)

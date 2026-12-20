@@ -58,6 +58,22 @@ std::string tr_torrent_metainfo::fix_webseed_url(tr_torrent_metainfo const& tm, 
 namespace
 {
 auto constexpr MaxBencDepth = 32;
+
+bool reject_duplicate_paths(tr_torrent_files const& files, tr_error& error)
+{
+    auto sorted_paths = files.sorted_by_path();
+    if (auto dupe = std::adjacent_find(
+            sorted_paths.begin(),
+            sorted_paths.end(),
+            [](auto const& p1, auto const& p2) { return p1.first == p2.first; });
+        dupe != sorted_paths.end())
+    {
+        error.set(EINVAL, fmt::format("duplicate path [{:s}]", dupe->first));
+        return false;
+    }
+
+    return true;
+}
 } // namespace
 
 struct MetainfoHandler final : public transmission::benc::BasicHandler<MaxBencDepth>
@@ -493,14 +509,8 @@ private:
 
         // FIXME: update for hybrid torrents with duplicate info between "file tree" and "files"
         // when "file tree" (bittorrent v2) supported
-        auto sorted_paths = tm_.files_.sorted_by_path();
-        if (auto dupe = std::adjacent_find(
-                sorted_paths.begin(),
-                sorted_paths.end(),
-                [](auto const& p1, auto const& p2) { return p1.first == p2.first; });
-            dupe != sorted_paths.end())
+        if (!reject_duplicate_paths(tm_.files_, context.error))
         {
-            context.error.set(EINVAL, fmt::format("duplicate path [{:s}]", dupe->first));
             return false;
         }
 
@@ -891,6 +901,11 @@ struct FilesOnlyHandler final : public transmission::benc::BasicHandler<MaxBencD
         {
             if (files_.file_count() > 0)
             {
+                if (!reject_duplicate_paths(files_, context.error))
+                {
+                    return false;
+                }
+
                 auto root = tr_pathbuf{};
                 tr_torrent_files::sanitize_subpath(name_, root);
                 if (!std::empty(root))

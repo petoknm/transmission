@@ -500,8 +500,9 @@ struct tr_torrent
 
     /// METAINFO - FILES
 
-    [[nodiscard]] TR_CONSTEXPR20 auto const& files() const noexcept
+    [[nodiscard]] auto const& files() const
     {
+        ensure_files_loaded();
         return metainfo_.files();
     }
 
@@ -510,13 +511,13 @@ struct tr_torrent
         return metainfo_.file_count();
     }
 
-    [[nodiscard]] TR_CONSTEXPR20 auto const& file_subpath(tr_file_index_t i) const
+    [[nodiscard]] auto const& file_subpath(tr_file_index_t i) const
     {
         ensure_files_loaded();
         return metainfo_.file_subpath(i);
     }
 
-    [[nodiscard]] TR_CONSTEXPR20 auto file_size(tr_file_index_t i) const
+    [[nodiscard]] auto file_size(tr_file_index_t i) const
     {
         ensure_files_loaded();
         return metainfo_.file_size(i);
@@ -524,7 +525,10 @@ struct tr_torrent
 
     void set_file_subpath(tr_file_index_t i, std::string_view subpath)
     {
-        ensure_files_loaded();
+        if (!ensure_files_loaded())
+        {
+            return;
+        }
         if (metainfo_.set_file_subpath(i, subpath))
         {
             has_custom_file_paths_ = true;
@@ -1400,7 +1404,7 @@ private:
 
     tr_stat stats_ = {};
 
-    Error error_;
+    mutable Error error_;
 
     VerifyDoneCallback verify_done_callback_;
 
