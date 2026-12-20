@@ -671,6 +671,11 @@ void tr_torrent::start_in_session_thread()
 
     // We are after `torrentStart` and before announcing to trackers/peers,
     // so now is the best time to create wanted empty files.
+    ensure_files_loaded();
+    if (!is_done())
+    {
+        ensure_pieces_loaded();
+    }
     create_empty_files();
 
     recheck_completeness();
@@ -725,6 +730,11 @@ void tr_torrent::stop_now()
     }
 
     set_is_queued(false);
+
+    if (!is_deleting_)
+    {
+        maybe_unload_inactive(now);
+    }
 }
 
 void tr_torrentRemoveInSessionThread(tr_torrent* tor, bool delete_flag, tr_fileFunc delete_func, void* delete_user_data)
@@ -736,6 +746,7 @@ void tr_torrentRemoveInSessionThread(tr_torrent* tor, bool delete_flag, tr_fileF
         // ensure the files are all closed and idle before moving
         tor->session->close_torrent_files(tor->id());
         tor->session->verify_remove(tor);
+        tor->ensure_files_loaded();
 
         if (delete_func == nullptr)
         {
@@ -1047,6 +1058,8 @@ void tr_torrent::init(tr_ctor const& ctor)
     {
         date_done_ = now_sec;
     }
+
+    maybe_unload_inactive(now_sec);
 }
 
 void tr_torrent::set_metainfo(tr_torrent_metainfo tm)
@@ -1111,6 +1124,7 @@ void tr_torrent::set_location_in_session_thread(std::string_view const path, boo
         // ensure the files are all closed and idle before moving
         session->close_torrent_files(id());
         session->verify_remove(this);
+        ensure_files_loaded();
 
         auto error = tr_error{};
         ok = files().move(current_dir(), path, name(), &error);
@@ -1192,6 +1206,11 @@ std::optional<tr_torrent_files::FoundFile> tr_torrent::find_file(tr_file_index_t
 {
     using namespace location_helpers;
 
+    if (!ensure_files_loaded())
+    {
+        return {};
+    }
+
     auto paths = std::array<std::string_view, 4>{};
     auto const n_paths = buildSearchPathArray(this, std::data(paths));
     return files().find(file_index, std::data(paths), n_paths);
@@ -1200,6 +1219,11 @@ std::optional<tr_torrent_files::FoundFile> tr_torrent::find_file(tr_file_index_t
 bool tr_torrent::has_any_local_data() const
 {
     using namespace location_helpers;
+
+    if (!ensure_files_loaded())
+    {
+        return false;
+    }
 
     auto paths = std::array<std::string_view, 4>{};
     auto const n_paths = buildSearchPathArray(this, std::data(paths));
@@ -1447,6 +1471,11 @@ tr_file_view tr_torrentFile(tr_torrent const* tor, tr_file_index_t file)
 {
     tr_return_val_if_fail(tr_isTorrent(tor), {});
 
+    if (!tor->ensure_files_loaded())
+    {
+        return {};
+    }
+
     auto const& subpath = tor->file_subpath(file);
     auto const priority = tor->file_priorities_.file_priority(file);
     auto const wanted = tor->files_wanted_.file_wanted(file);
@@ -1512,7 +1541,8 @@ tr_torrent_view tr_torrentView(tr_torrent const* tor)
     ret.piece_size = tor->piece_size();
     ret.n_pieces = tor->piece_count();
     ret.is_private = tor->is_private();
-    ret.is_folder = tor->file_count() > 1 || (tor->file_count() == 1 && tr_strv_contains(tor->file_subpath(0), '/'));
+    ret.is_folder = tor->file_count() > 1 ||
+        (tor->file_count() == 1 && tor->ensure_files_loaded() && tr_strv_contains(tor->file_subpath(0), '/'));
 
     return ret;
 }
@@ -1714,7 +1744,12 @@ void tr_torrent::VerifyMediator::on_verify_started()
 {
     tr_logAddDebugTor(tor_, "Verifying torrent");
     time_started_ = tr_time();
+    auto const lock = tor_->unique_lock();
     tor_->set_verify_state(VerifyState::Active);
+    if (!tor_->ensure_files_loaded() || !tor_->ensure_pieces_loaded())
+    {
+        tr_logAddErrorTor(tor_, "Couldn't reload torrent metadata for verification");
+    }
 }
 
 void tr_torrent::VerifyMediator::on_piece_checked(tr_piece_index_t const piece, bool const has_piece)
@@ -1777,6 +1812,8 @@ void tr_torrent::VerifyMediator::on_verify_done(bool const aborted)
                 {
                     tor->start(false, !tor->checked_pieces_.has_none());
                 }
+
+                tor->maybe_unload_inactive();
             });
     }
 }
@@ -1919,6 +1956,7 @@ void tr_torrent::recheck_completeness()
         {
             save_resume_file();
             callScriptIfEnabled(this, TR_SCRIPT_ON_TORRENT_DONE);
+            maybe_unload_inactive();
         }
     }
 }
@@ -2211,7 +2249,156 @@ uint64_t tr_torrentGetBytesLeftToAllocate(tr_torrent const* tor)
 
 std::string_view tr_torrent::primary_mime_type() const
 {
+    if (!ensure_files_loaded())
+    {
+        return "application/octet-stream";
+    }
+
     return files().primary_mime_type();
+}
+
+bool tr_torrent::ensure_pieces_loaded() const
+{
+    if (metainfo_.pieces_loaded())
+    {
+        return true;
+    }
+
+    if (session == nullptr || !has_metainfo())
+    {
+        return false;
+    }
+
+    auto const lock = unique_lock();
+    if (metainfo_.pieces_loaded())
+    {
+        return true;
+    }
+
+    auto error = tr_error{};
+    auto const filename = torrent_file();
+    if (!metainfo_.load_pieces_from_file(filename, &error))
+    {
+        tr_logAddWarnTor(
+            this,
+            fmt::format("Couldn't reload piece hashes from '{}': {} ({})", filename, error.message(), error.code()));
+        return false;
+    }
+
+    return true;
+}
+
+bool tr_torrent::ensure_files_loaded() const
+{
+    if (metainfo_.files_loaded() && fpm_.is_loaded())
+    {
+        return true;
+    }
+
+    if (session == nullptr || !has_metainfo())
+    {
+        return false;
+    }
+
+    auto const lock = unique_lock();
+    if (!metainfo_.files_loaded())
+    {
+        auto error = tr_error{};
+        auto const filename = torrent_file();
+        if (!metainfo_.load_files_from_file(filename, &error))
+        {
+            tr_logAddWarnTor(
+                this,
+                fmt::format("Couldn't reload file list from '{}': {} ({})", filename, error.message(), error.code()));
+            return false;
+        }
+    }
+
+    if (!fpm_.is_loaded())
+    {
+        fpm_.reset(metainfo_);
+    }
+
+    return true;
+}
+
+void tr_torrent::unload_pieces() noexcept
+{
+    if (metainfo_.pieces_loaded())
+    {
+        metainfo_.unload_pieces();
+    }
+}
+
+void tr_torrent::unload_files() noexcept
+{
+    if (has_custom_file_paths_)
+    {
+        return;
+    }
+
+    if (metainfo_.files_loaded())
+    {
+        metainfo_.unload_files();
+    }
+
+    if (fpm_.is_loaded())
+    {
+        fpm_.unload();
+    }
+}
+
+bool tr_torrent::should_unload_pieces() const noexcept
+{
+    if (!has_metainfo() || verify_state_ != VerifyState::None)
+    {
+        return false;
+    }
+
+    auto const act = activity();
+    return act == TR_STATUS_STOPPED || act == TR_STATUS_DOWNLOAD_WAIT || act == TR_STATUS_SEED_WAIT ||
+        (act == TR_STATUS_SEED && is_seed());
+}
+
+bool tr_torrent::should_unload_files(time_t const now) const noexcept
+{
+    if (!has_metainfo() || has_custom_file_paths_ || verify_state_ != VerifyState::None)
+    {
+        return false;
+    }
+
+    auto const act = activity();
+    if (act == TR_STATUS_STOPPED || act == TR_STATUS_DOWNLOAD_WAIT || act == TR_STATUS_SEED_WAIT)
+    {
+        return true;
+    }
+
+    if (act == TR_STATUS_SEED)
+    {
+        auto const peer_count = swarm != nullptr ? tr_swarmGetStats(swarm).peer_count : 0U;
+        if (peer_count == 0U)
+        {
+            if (auto const idle = idle_seconds(now); idle && *idle >= IdleFileUnloadSeconds)
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+void tr_torrent::maybe_unload_inactive(time_t const now) noexcept
+{
+    if (should_unload_pieces())
+    {
+        unload_pieces();
+    }
+
+    if (should_unload_files(now))
+    {
+        unload_files();
+    }
 }
 
 // ---
@@ -2523,7 +2710,11 @@ void tr_torrent::rename_path_in_session_thread(
 
     auto error = 0;
 
-    if (!renameArgsAreValid(this, oldpath, newname))
+    if (!ensure_files_loaded())
+    {
+        error = ENOENT;
+    }
+    else if (!renameArgsAreValid(this, oldpath, newname))
     {
         error = EINVAL;
     }

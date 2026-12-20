@@ -41,6 +41,33 @@ public:
     // On failure, the file is left unchanged.
     [[nodiscard]] bool save_announce_list(std::string_view benc_filename, tr_error* error = nullptr);
 
+    // On-demand piece hash / file list unloading & reloading
+    [[nodiscard]] bool pieces_loaded() const noexcept
+    {
+        return !std::empty(pieces_);
+    }
+    [[nodiscard]] size_t pieces_capacity() const noexcept
+    {
+        return pieces_.capacity();
+    }
+    void unload_pieces() noexcept
+    {
+        std::vector<tr_sha1_digest_t>{}.swap(pieces_);
+    }
+    bool parse_pieces_benc(std::string_view benc, tr_error* error = nullptr);
+    bool load_pieces_from_file(std::string_view benc_filename, tr_error* error = nullptr);
+
+    [[nodiscard]] bool files_loaded() const noexcept
+    {
+        return files_.is_loaded();
+    }
+    void unload_files() noexcept
+    {
+        files_.unload();
+    }
+    bool parse_files_benc(std::string_view benc, tr_error* error = nullptr);
+    bool load_files_from_file(std::string_view benc_filename, tr_error* error = nullptr);
+
     // FILES
 
     [[nodiscard]] constexpr auto const& files() const noexcept
@@ -60,9 +87,9 @@ public:
         return files().path(i);
     }
 
-    void set_file_subpath(tr_file_index_t i, std::string_view subpath)
+    bool set_file_subpath(tr_file_index_t i, std::string_view subpath)
     {
-        files_.set_path(i, subpath);
+        return files_.set_path(i, subpath);
     }
 
     /// BLOCK INFO
@@ -142,11 +169,9 @@ public:
         return pieces_[piece];
     }
 
-    [[nodiscard]] TR_CONSTEXPR20 bool has_v1_metadata() const noexcept
+    [[nodiscard]] constexpr bool has_v1_metadata() const noexcept
     {
-        // need 'pieces' field and 'files' or 'length'
-        // TODO check for 'files' or 'length'
-        return !std::empty(pieces_);
+        return has_v1_metadata_;
     }
 
     [[nodiscard]] constexpr bool has_v2_metadata() const noexcept
@@ -240,6 +265,7 @@ private:
     uint64_t info_dict_offset_ = 0;
 
     bool has_magnet_info_hash_ = false;
+    bool has_v1_metadata_ = false;
     bool is_private_ = false;
     bool is_v2_ = false;
 };

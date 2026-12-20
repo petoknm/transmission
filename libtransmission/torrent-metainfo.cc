@@ -384,6 +384,7 @@ struct MetainfoHandler final : public transmission::benc::BasicHandler<MaxBencDe
 
             tm_.pieces_.resize(len / Sha1Len);
             std::copy_n(std::data(value), len, reinterpret_cast<char*>(std::data(tm_.pieces_)));
+            tm_.has_v1_metadata_ = !std::empty(tm_.pieces_);
         }
         else if (pathStartsWith(PieceLayersKey))
         {
@@ -771,6 +772,289 @@ bool tr_torrent_metainfo::save_announce_list(std::string_view const benc_filenam
     return true;
 }
 
+namespace
+{
+struct PiecesOnlyHandler final : public transmission::benc::BasicHandler<MaxBencDepth>
+{
+    using BasicHandler = transmission::benc::BasicHandler<MaxBencDepth>;
+
+    std::vector<tr_sha1_digest_t>& pieces_;
+    size_t expected_piece_count_;
+    bool found_ = false;
+
+    PiecesOnlyHandler(std::vector<tr_sha1_digest_t>& pieces, size_t expected_piece_count)
+        : pieces_{ pieces }
+        , expected_piece_count_{ expected_piece_count }
+    {
+    }
+
+    bool String(std::string_view value, Context const& context) override
+    {
+        if (pathIs(InfoKey, PiecesKey))
+        {
+            static auto constexpr Sha1Len = std::tuple_size_v<tr_sha1_digest_t>;
+            auto const len = std::size(value);
+            if (len % Sha1Len != 0U)
+            {
+                context.error.set(EINVAL, fmt::format("invalid 'pieces' size: {}", len));
+                return false;
+            }
+
+            auto const n_pieces = len / Sha1Len;
+            if (expected_piece_count_ != 0U && n_pieces != expected_piece_count_)
+            {
+                context.error.set(
+                    EINVAL,
+                    fmt::format("'pieces' and torrent size mismatch: {}, {}", expected_piece_count_, n_pieces));
+                return false;
+            }
+
+            pieces_.resize(n_pieces);
+            std::copy_n(std::data(value), len, reinterpret_cast<char*>(std::data(pieces_)));
+            pieces_.shrink_to_fit();
+            found_ = true;
+        }
+
+        return true;
+    }
+
+    static constexpr std::string_view InfoKey = "info"sv;
+    static constexpr std::string_view PiecesKey = "pieces"sv;
+};
+
+struct FilesOnlyHandler final : public transmission::benc::BasicHandler<MaxBencDepth>
+{
+    using BasicHandler = transmission::benc::BasicHandler<MaxBencDepth>;
+
+    tr_torrent_files files_;
+    std::string name_;
+    tr_pathbuf file_subpath_;
+    int64_t file_length_ = 0;
+    int64_t length_ = 0;
+
+    enum class State : uint8_t
+    {
+        UsePath,
+        Files,
+        FilesIgnored,
+        FileTree,
+        PieceLayers,
+    };
+    State state_ = State::UsePath;
+
+    bool StartDict(Context const& context) override
+    {
+        if (pathIs(InfoKey, FileTreeKey))
+        {
+            state_ = State::FileTree;
+        }
+        else if (pathIs(PieceLayersKey))
+        {
+            state_ = State::PieceLayers;
+        }
+
+        return BasicHandler::StartDict(context);
+    }
+
+    bool EndDict(Context const& context) override
+    {
+        BasicHandler::EndDict(context);
+
+        if (state_ == State::FileTree && pathIs(InfoKey))
+        {
+            state_ = State::UsePath;
+        }
+        else if (state_ == State::PieceLayers && depth() == 1)
+        {
+            state_ = State::UsePath;
+        }
+        else if (state_ == State::Files)
+        {
+            if (pathIs(InfoKey))
+            {
+                state_ = State::UsePath;
+            }
+            else if (std::empty(file_subpath_))
+            {
+                context.error.set(EINVAL, fmt::format("invalid path [{:s}]", file_subpath_));
+                return false;
+            }
+            else
+            {
+                files_.add(file_subpath_, file_length_);
+                file_length_ = 0;
+                file_subpath_.clear();
+            }
+        }
+
+        if (pathIs(InfoKey))
+        {
+            if (files_.file_count() > 0)
+            {
+                auto root = tr_pathbuf{};
+                tr_torrent_files::sanitize_subpath(name_, root);
+                if (!std::empty(root))
+                {
+                    files_.insert_subpath_prefix(root);
+                }
+            }
+            return true;
+        }
+
+        if (depth() == 0)
+        {
+            if (files_.file_count() == 0 && length_ != 0 && !std::empty(name_))
+            {
+                files_.add(tr_torrent_files::sanitize_subpath(name_), length_);
+            }
+            files_.shrink_to_fit();
+            return files_.file_count() > 0;
+        }
+
+        return depth() > 0;
+    }
+
+    bool StartArray(Context const& context) override
+    {
+        if (pathIs(InfoKey, FilesKey))
+        {
+            state_ = std::empty(files_) ? State::Files : State::FilesIgnored;
+            file_subpath_.clear();
+            file_length_ = 0;
+        }
+        else if (pathStartsWith(InfoKey, FilesKey, ArrayKey, PathUtf8Key))
+        {
+            file_subpath_.clear();
+        }
+
+        return BasicHandler::StartArray(context);
+    }
+
+    bool EndArray(Context const& context) override
+    {
+        BasicHandler::EndArray(context);
+
+        if ((state_ == State::Files || state_ == State::FilesIgnored) && currentKey() == FilesKey)
+        {
+            state_ = State::UsePath;
+        }
+
+        return true;
+    }
+
+    bool Int64(int64_t value, Context const& /*context*/) override
+    {
+        if (state_ == State::Files)
+        {
+            if (currentKey() == LengthKey)
+            {
+                file_length_ = value;
+            }
+        }
+        else if (pathIs(InfoKey, LengthKey))
+        {
+            length_ = value;
+        }
+
+        return true;
+    }
+
+    bool String(std::string_view value, Context const& /*context*/) override
+    {
+        auto const curdepth = depth();
+
+        if (state_ == State::Files)
+        {
+            if (curdepth > 1 && (key(curdepth - 1) == PathKey || key(curdepth - 1) == PathUtf8Key))
+            {
+                if (!std::empty(file_subpath_))
+                {
+                    file_subpath_ += '/';
+                }
+                tr_torrent_files::sanitize_subpath(tr_strv_convert_utf8(value), file_subpath_);
+            }
+        }
+        else if (pathIs(InfoKey, NameKey) || pathIs(InfoKey, NameUtf8Key))
+        {
+            name_ = tr_strv_convert_utf8(value);
+        }
+
+        return true;
+    }
+
+    static constexpr std::string_view FileTreeKey = "file tree"sv;
+    static constexpr std::string_view FilesKey = "files"sv;
+    static constexpr std::string_view InfoKey = "info"sv;
+    static constexpr std::string_view LengthKey = "length"sv;
+    static constexpr std::string_view NameKey = "name"sv;
+    static constexpr std::string_view NameUtf8Key = "name.utf-8"sv;
+    static constexpr std::string_view PathKey = "path"sv;
+    static constexpr std::string_view PathUtf8Key = "path.utf-8"sv;
+    static constexpr std::string_view PieceLayersKey = "piece layers"sv;
+};
+} // namespace
+
+bool tr_torrent_metainfo::parse_pieces_benc(std::string_view benc, tr_error* error)
+{
+    auto stack = transmission::benc::ParserStack<MaxBencDepth>{};
+    auto loaded = std::vector<tr_sha1_digest_t>{};
+    auto handler = PiecesOnlyHandler{ loaded, block_info_.piece_count() };
+
+    auto local_error = tr_error{};
+    if (error == nullptr)
+    {
+        error = &local_error;
+    }
+
+    if (!transmission::benc::parse(benc, stack, handler, nullptr, error) || !handler.found_)
+    {
+        return false;
+    }
+
+    pieces_ = std::move(loaded);
+    has_v1_metadata_ = !std::empty(pieces_);
+    return true;
+}
+
+bool tr_torrent_metainfo::load_pieces_from_file(std::string_view filename, tr_error* error)
+{
+    auto contents = std::vector<char>{};
+    return tr_file_read(filename, contents, error) && parse_pieces_benc({ std::data(contents), std::size(contents) }, error);
+}
+
+bool tr_torrent_metainfo::parse_files_benc(std::string_view benc, tr_error* error)
+{
+    auto stack = transmission::benc::ParserStack<MaxBencDepth>{};
+    auto handler = FilesOnlyHandler{};
+
+    auto local_error = tr_error{};
+    if (error == nullptr)
+    {
+        error = &local_error;
+    }
+
+    if (!transmission::benc::parse(benc, stack, handler, nullptr, error))
+    {
+        return false;
+    }
+
+    if (files_.file_count() != 0U && handler.files_.file_count() != files_.file_count())
+    {
+        error->set(
+            EINVAL,
+            fmt::format("file count mismatch on reload: expected {}, got {}", files_.file_count(), handler.files_.file_count()));
+        return false;
+    }
+
+    files_ = std::move(handler.files_);
+    return true;
+}
+
+bool tr_torrent_metainfo::load_files_from_file(std::string_view filename, tr_error* error)
+{
+    auto contents = std::vector<char>{};
+    return tr_file_read(filename, contents, error) && parse_files_benc({ std::data(contents), std::size(contents) }, error);
+}
 std::string tr_torrent_metainfo::make_filename(
     std::string_view dirname,
     std::string_view name,

@@ -349,4 +349,166 @@ TEST_F(TorrentMetainfoTest, utf8Test)
     EXPECT_EQ("bad-utf8-path/file\uFFFD.foo", tm.file_subpath(1));
 }
 
+TEST_F(TorrentMetainfoTest, unloadAndReloadPieces)
+{
+    auto const src_filename = tr_pathbuf{ LIBTRANSMISSION_TEST_ASSETS_DIR "/Android-x86 8.1 r6 iso.torrent"sv };
+    auto tm = tr_torrent_metainfo{};
+    ASSERT_TRUE(tm.parse_torrent_file(src_filename));
+    ASSERT_TRUE(tm.has_v1_metadata());
+    ASSERT_TRUE(tm.pieces_loaded());
+
+    auto const expected_piece_count = tm.piece_count();
+    ASSERT_GT(expected_piece_count, 0U);
+    auto expected_hashes = std::vector<tr_sha1_digest_t>{};
+    expected_hashes.reserve(expected_piece_count);
+    for (tr_piece_index_t i = 0U; i < expected_piece_count; ++i)
+    {
+        expected_hashes.push_back(tm.piece_hash(i));
+    }
+
+    tm.unload_pieces();
+    EXPECT_FALSE(tm.pieces_loaded());
+    EXPECT_EQ(0U, tm.pieces_capacity());
+    EXPECT_TRUE(tm.has_v1_metadata());
+    EXPECT_EQ(expected_piece_count, tm.piece_count());
+
+    auto error = tr_error{};
+    ASSERT_TRUE(tm.load_pieces_from_file(src_filename, &error)) << error.message();
+    EXPECT_TRUE(tm.pieces_loaded());
+    EXPECT_EQ(expected_piece_count, tm.piece_count());
+    for (tr_piece_index_t i = 0U; i < expected_piece_count; ++i)
+    {
+        EXPECT_EQ(expected_hashes[i], tm.piece_hash(i)) << "mismatch at piece " << i;
+    }
+}
+
+TEST_F(TorrentMetainfoTest, unloadAndReloadFiles)
+{
+    // Multi-file torrent
+    {
+        auto const src_filename = tr_pathbuf{ LIBTRANSMISSION_TEST_ASSETS_DIR "/bad-utf8-path.torrent"sv };
+        auto tm = tr_torrent_metainfo{};
+        ASSERT_TRUE(tm.parse_torrent_file(src_filename));
+        ASSERT_TRUE(tm.files_loaded());
+        ASSERT_GT(tm.file_count(), 1U);
+
+        auto const expected_count = tm.file_count();
+        auto const expected_total = tm.total_size();
+        auto expected_paths = std::vector<std::string>{};
+        auto expected_sizes = std::vector<uint64_t>{};
+        for (tr_file_index_t i = 0U; i < expected_count; ++i)
+        {
+            expected_paths.push_back(tm.file_subpath(i));
+            expected_sizes.push_back(tm.file_size(i));
+        }
+
+        tm.unload_files();
+        EXPECT_FALSE(tm.files_loaded());
+        EXPECT_FALSE(tm.empty());
+        EXPECT_EQ(expected_count, tm.file_count());
+        EXPECT_EQ(expected_total, tm.total_size());
+
+        auto error = tr_error{};
+        ASSERT_TRUE(tm.load_files_from_file(src_filename, &error)) << error.message();
+        EXPECT_TRUE(tm.files_loaded());
+        EXPECT_EQ(expected_count, tm.file_count());
+        EXPECT_EQ(expected_total, tm.total_size());
+        for (tr_file_index_t i = 0U; i < expected_count; ++i)
+        {
+            EXPECT_EQ(expected_paths[i], tm.file_subpath(i));
+            EXPECT_EQ(expected_sizes[i], tm.file_size(i));
+        }
+    }
+
+    // Single-file torrent
+    {
+        auto const src_filename = tr_pathbuf{ LIBTRANSMISSION_TEST_ASSETS_DIR "/Android-x86 8.1 r6 iso.torrent"sv };
+        auto tm = tr_torrent_metainfo{};
+        ASSERT_TRUE(tm.parse_torrent_file(src_filename));
+        ASSERT_EQ(1U, tm.file_count());
+
+        auto const expected_path = tm.file_subpath(0);
+        auto const expected_size = tm.file_size(0);
+
+        tm.unload_files();
+        EXPECT_FALSE(tm.files_loaded());
+        EXPECT_FALSE(tm.empty());
+        EXPECT_EQ(1U, tm.file_count());
+
+        auto error = tr_error{};
+        ASSERT_TRUE(tm.load_files_from_file(src_filename, &error)) << error.message();
+        EXPECT_TRUE(tm.files_loaded());
+        EXPECT_EQ(expected_path, tm.file_subpath(0));
+        EXPECT_EQ(expected_size, tm.file_size(0));
+    }
+}
+
+TEST_F(TorrentMetainfoTest, stoppedTorrentUnloadsAndReloadsOnAccessAndVerify)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    ASSERT_NE(nullptr, tor);
+    EXPECT_EQ(TR_STATUS_STOPPED, tor->activity());
+
+    auto const expected_name = tor->name();
+    auto const expected_hash = tor->info_hash_string();
+    auto const expected_file_count = tor->file_count();
+    auto const expected_total_size = tor->total_size();
+    auto const expected_piece_count = tor->piece_count();
+
+    // After init in stopped state, piece hashes and file list should be unloaded
+    EXPECT_FALSE(tor->pieces_loaded());
+    EXPECT_FALSE(tor->files_loaded());
+    EXPECT_FALSE(tor->fpm_loaded());
+
+    // Lightweight summary fields remain accessible without reloading
+    EXPECT_EQ(expected_name, tor->name());
+    EXPECT_EQ(expected_hash, tor->info_hash_string());
+    EXPECT_EQ(expected_file_count, tor->file_count());
+    EXPECT_EQ(expected_total_size, tor->total_size());
+    EXPECT_EQ(expected_piece_count, tor->piece_count());
+
+    // Accessing tr_torrentFile transparently reloads files_ and fpm_
+    auto const file_view = tr_torrentFile(tor, 0);
+    EXPECT_NE(nullptr, file_view.name);
+    EXPECT_GT(file_view.length, 0U);
+    EXPECT_TRUE(tor->files_loaded());
+    EXPECT_TRUE(tor->fpm_loaded());
+
+    // Explicit idle pass unloads them again for stopped torrent
+    tor->maybe_unload_inactive();
+    EXPECT_FALSE(tor->pieces_loaded());
+    EXPECT_FALSE(tor->files_loaded());
+    EXPECT_FALSE(tor->fpm_loaded());
+
+    // Verifying reloads piece hashes & files cleanly, then unloads when done
+    blockingTorrentVerify(tor);
+    EXPECT_EQ(TR_STATUS_STOPPED, tor->activity());
+    EXPECT_FALSE(tor->pieces_loaded());
+    EXPECT_FALSE(tor->files_loaded());
+    EXPECT_FALSE(tor->fpm_loaded());
+
+    tr_torrentRemove(tor, false, nullptr, nullptr);
+}
+
+TEST_F(TorrentMetainfoTest, renamedFilePreventsUnload)
+{
+    auto* const tor = zeroTorrentInit(ZeroTorrentState::NoFiles);
+    ASSERT_NE(nullptr, tor);
+    EXPECT_FALSE(tor->files_loaded());
+
+    auto const custom_path = "custom/renamed-file.bin"sv;
+    tor->set_file_subpath(0, custom_path);
+    EXPECT_TRUE(tor->files_loaded());
+    EXPECT_FALSE(tor->should_unload_files(tr_time()));
+
+    tor->maybe_unload_inactive();
+    EXPECT_TRUE(tor->files_loaded());
+    EXPECT_EQ(custom_path, tor->file_subpath(0));
+
+    // Piece hashes can still be unloaded even when file paths are customized
+    EXPECT_FALSE(tor->pieces_loaded());
+
+    tr_torrentRemove(tor, false, nullptr, nullptr);
+}
+
 } // namespace libtransmission::test

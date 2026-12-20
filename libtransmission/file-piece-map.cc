@@ -32,6 +32,8 @@ tr_file_piece_map::tr_file_piece_map(tr_block_info const& block_info, uint64_t c
 
 void tr_file_piece_map::reset(tr_block_info const& block_info, uint64_t const* const file_sizes, size_t const n_files)
 {
+    file_count_ = n_files;
+
     file_bytes_.resize(n_files);
     file_bytes_.shrink_to_fit();
 

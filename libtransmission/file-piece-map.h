@@ -54,9 +54,21 @@ public:
 
     [[nodiscard]] file_offset_t file_offset(uint64_t offset) const;
 
-    [[nodiscard]] TR_CONSTEXPR20 size_t file_count() const
+    [[nodiscard]] TR_CONSTEXPR20 size_t file_count() const noexcept
     {
-        return std::size(file_pieces_);
+        return file_count_;
+    }
+
+    [[nodiscard]] TR_CONSTEXPR20 bool is_loaded() const noexcept
+    {
+        return file_count_ == 0U || !std::empty(file_pieces_);
+    }
+
+    void unload() noexcept
+    {
+        std::vector<byte_span_t>{}.swap(file_bytes_);
+        std::vector<piece_span_t>{}.swap(file_pieces_);
+        std::vector<tr_piece_index_t>{}.swap(edge_pieces_);
     }
 
     [[nodiscard]] TR_CONSTEXPR20 auto byte_span_for_file(tr_file_index_t const file) const
@@ -70,15 +82,17 @@ public:
         return std::binary_search(std::begin(edge_pieces_), std::end(edge_pieces_), piece);
     }
 
+    void reset(tr_torrent_metainfo const& tm);
+
 private:
     using byte_span_t = index_span_t<uint64_t>;
 
-    void reset(tr_torrent_metainfo const& tm);
     void reset(tr_block_info const& block_info, uint64_t const* file_sizes, size_t n_files);
 
     std::vector<byte_span_t> file_bytes_;
     std::vector<piece_span_t> file_pieces_;
     std::vector<tr_piece_index_t> edge_pieces_;
+    size_t file_count_ = 0U;
 };
 
 class tr_file_priorities
@@ -112,6 +126,11 @@ public:
     [[nodiscard]] TR_CONSTEXPR20 bool file_wanted(tr_file_index_t file) const
     {
         return wanted_.test(file);
+    }
+
+    [[nodiscard]] bool has_all() const noexcept
+    {
+        return wanted_.has_all();
     }
 
     [[nodiscard]] bool piece_wanted(tr_piece_index_t piece) const;

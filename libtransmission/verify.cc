@@ -49,6 +49,12 @@ void tr_verify_worker::verify_torrent(
     auto last_slept_at = current_time_secs();
 
     auto const& metainfo = verify_mediator.metainfo();
+    if (!metainfo.pieces_loaded() || !metainfo.files_loaded())
+    {
+        verify_mediator.on_verify_done(true /*aborted*/);
+        return;
+    }
+
     while (!abort_flag && piece < metainfo.piece_count())
     {
         auto const file_length = metainfo.file_size(file_index);

@@ -196,6 +196,12 @@ void read_or_write_piece(
         return;
     }
 
+    if (!tor.ensure_files_loaded())
+    {
+        error.set_from_errno(ENOENT);
+        return;
+    }
+
     auto [file_index, file_offset] = tor.file_offset(loc);
     auto& session = *tor.session;
     auto& open_files = session.openFiles();
@@ -281,6 +287,11 @@ int tr_ioWrite(tr_torrent& tor, tr_block_info::Location const& loc, size_t const
 
 bool tr_ioTestPiece(tr_torrent const& tor, tr_piece_index_t const piece)
 {
+    if (!tor.ensure_pieces_loaded())
+    {
+        return false;
+    }
+
     auto const hash = recalculate_hash(tor, piece);
     return hash && *hash == tor.piece_hash(piece);
 }

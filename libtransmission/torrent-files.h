@@ -32,12 +32,17 @@ struct tr_torrent_files
 public:
     [[nodiscard]] TR_CONSTEXPR20 bool empty() const noexcept
     {
-        return std::empty(files_);
+        return file_count() == 0U;
     }
 
     [[nodiscard]] TR_CONSTEXPR20 size_t file_count() const noexcept
     {
-        return std::size(files_);
+        return loaded_ ? std::size(files_) : file_count_;
+    }
+
+    [[nodiscard]] constexpr bool is_loaded() const noexcept
+    {
+        return loaded_;
     }
 
     [[nodiscard]] TR_CONSTEXPR20 uint64_t file_size(tr_file_index_t file_index) const
@@ -55,9 +60,9 @@ public:
         return files_.at(file_index).path_;
     }
 
-    void set_path(tr_file_index_t file_index, std::string_view path)
+    bool set_path(tr_file_index_t file_index, std::string_view path)
     {
-        files_.at(file_index).set_path(path);
+        return files_.at(file_index).set_path(path);
     }
 
     void insert_subpath_prefix(std::string_view path)
@@ -81,10 +86,22 @@ public:
         files_.shrink_to_fit();
     }
 
+    void unload() noexcept
+    {
+        if (loaded_)
+        {
+            file_count_ = std::size(files_);
+            loaded_ = false;
+        }
+        std::vector<file_t>{}.swap(files_);
+    }
+
     TR_CONSTEXPR20 void clear() noexcept
     {
         files_.clear();
+        file_count_ = 0U;
         total_size_ = uint64_t{};
+        loaded_ = true;
     }
 
     [[nodiscard]] auto sorted_by_path() const
@@ -104,8 +121,10 @@ public:
 
     tr_file_index_t add(std::string_view path, uint64_t file_size)
     {
+        loaded_ = true;
         auto const ret = static_cast<tr_file_index_t>(std::size(files_));
         files_.emplace_back(path, file_size);
+        file_count_ = std::size(files_);
         total_size_ += file_size;
         return ret;
     }
@@ -177,13 +196,15 @@ private:
     struct file_t
     {
     public:
-        void set_path(std::string_view subpath)
+        bool set_path(std::string_view subpath)
         {
             if (path_ != subpath)
             {
                 path_ = subpath;
                 path_.shrink_to_fit();
+                return true;
             }
+            return false;
         }
 
         file_t(std::string_view path, uint64_t size)
@@ -197,5 +218,7 @@ private:
     };
 
     std::vector<file_t> files_;
+    size_t file_count_ = 0U;
     uint64_t total_size_ = 0;
+    bool loaded_ = true;
 };

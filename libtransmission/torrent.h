@@ -399,11 +399,13 @@ struct tr_torrent
 
     [[nodiscard]] auto piece_span_for_file(tr_file_index_t file) const
     {
+        ensure_files_loaded();
         return fpm_.piece_span_for_file(file);
     }
 
     [[nodiscard]] auto file_offset(tr_block_info::Location loc) const
     {
+        ensure_files_loaded();
         return fpm_.file_offset(loc.byte);
     }
 
@@ -411,6 +413,10 @@ struct tr_torrent
 
     [[nodiscard]] bool piece_is_wanted(tr_piece_index_t piece) const
     {
+        if (!files_wanted_.has_all())
+        {
+            ensure_files_loaded();
+        }
         return files_wanted_.piece_wanted(piece);
     }
 
@@ -433,6 +439,7 @@ struct tr_torrent
 
     [[nodiscard]] tr_priority_t piece_priority(tr_piece_index_t piece) const
     {
+        ensure_files_loaded();
         return file_priorities_.piece_priority(piece);
     }
 
@@ -481,17 +488,44 @@ struct tr_torrent
 
     [[nodiscard]] TR_CONSTEXPR20 auto const& file_subpath(tr_file_index_t i) const
     {
+        ensure_files_loaded();
         return metainfo_.file_subpath(i);
     }
 
     [[nodiscard]] TR_CONSTEXPR20 auto file_size(tr_file_index_t i) const
     {
+        ensure_files_loaded();
         return metainfo_.file_size(i);
     }
 
     void set_file_subpath(tr_file_index_t i, std::string_view subpath)
     {
-        metainfo_.set_file_subpath(i, subpath);
+        ensure_files_loaded();
+        if (metainfo_.set_file_subpath(i, subpath))
+        {
+            has_custom_file_paths_ = true;
+        }
+    }
+
+    // On-demand unloading / reloading of piece hashes and file lists
+    bool ensure_pieces_loaded() const;
+    bool ensure_files_loaded() const;
+    void unload_pieces() noexcept;
+    void unload_files() noexcept;
+    [[nodiscard]] bool should_unload_pieces() const noexcept;
+    [[nodiscard]] bool should_unload_files(time_t now) const noexcept;
+    void maybe_unload_inactive(time_t now = tr_time()) noexcept;
+    [[nodiscard]] bool pieces_loaded() const noexcept
+    {
+        return metainfo_.pieces_loaded();
+    }
+    [[nodiscard]] bool files_loaded() const noexcept
+    {
+        return metainfo_.files_loaded();
+    }
+    [[nodiscard]] bool fpm_loaded() const noexcept
+    {
+        return fpm_.is_loaded();
     }
 
     [[nodiscard]] std::optional<tr_torrent_files::FoundFile> find_file(tr_file_index_t file_index) const;
@@ -525,6 +559,7 @@ struct tr_torrent
 
     [[nodiscard]] auto piece_hash(tr_piece_index_t i) const
     {
+        ensure_pieces_loaded();
         return metainfo_.piece_hash(i);
     }
 
@@ -665,6 +700,10 @@ struct tr_torrent
             is_queued_ = queued;
             mark_changed();
             set_dirty();
+            if (queued)
+            {
+                maybe_unload_inactive();
+            }
         }
     }
 
@@ -952,6 +991,8 @@ struct tr_torrent
         {
             tr_torrentStop(this);
         }
+
+        maybe_unload_inactive();
     }
 
     [[nodiscard]] constexpr auto announce_key() const noexcept
@@ -1265,6 +1306,7 @@ private:
 
     [[nodiscard]] TR_CONSTEXPR20 tr_byte_span_t byte_span_for_file(tr_file_index_t file) const
     {
+        ensure_files_loaded();
         return fpm_.byte_span_for_file(file);
     }
 
@@ -1345,7 +1387,7 @@ private:
 
     labels_t labels_;
 
-    tr_torrent_metainfo metainfo_;
+    mutable tr_torrent_metainfo metainfo_;
 
     /* Used when the torrent has been created with a magnet link
      * and we're in the process of downloading the metainfo from
@@ -1356,7 +1398,7 @@ private:
 
     tr_completion completion_;
 
-    tr_file_piece_map fpm_ = tr_file_piece_map{ metainfo_ };
+    mutable tr_file_piece_map fpm_ = tr_file_piece_map{ metainfo_ };
 
     // when Transmission thinks the torrent's files were last changed
     std::vector<time_t> file_mtimes_;
@@ -1436,6 +1478,12 @@ private:
     // start the torrent after all the startup scaffolding is done,
     // e.g. fetching metadata from peers and/or verifying the torrent
     bool start_when_stable_ = false;
+
+    // true if any file path differs from the .torrent file on disk (e.g. via torrent-rename-path);
+    // when true, file list must stay resident in memory so renames are not lost on reload.
+    bool has_custom_file_paths_ = false;
+
+    static constexpr time_t IdleFileUnloadSeconds = 5 * 60;
 };
 
 // ---

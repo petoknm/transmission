@@ -443,6 +443,11 @@ tr_resume::fields_t load_name(tr_variant::Map const& map, tr_torrent* tor)
 void save_filenames(tr_variant::Map& map, tr_torrent const* tor)
 {
     auto const n = tor->file_count();
+    if (n == 0U || !tor->ensure_files_loaded())
+    {
+        return;
+    }
+
     auto list = tr_variant::Vector{};
     list.reserve(n);
     for (tr_file_index_t i = 0; i < n; ++i)
