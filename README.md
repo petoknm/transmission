@@ -1,101 +1,83 @@
-## About
+# Transmission — Low-Memory / High-Torrent-Count Fork
 
-Transmission is a fast, easy, and free BitTorrent client. It comes in several flavors:
-  * A native macOS GUI application
-  * GTK+ and Qt GUI applications for Linux, BSD, etc.
-  * A Qt-based Windows-compatible GUI application
-  * A headless daemon for servers and routers
-  * A web UI for remote controlling any of the above
-  
-Visit https://transmissionbt.com/ for more information.
+A focused fork of [Transmission](https://github.com/transmission/transmission) (based on **v4.1.5**) optimized for **memory-constrained NAS devices** running **thousands of torrents and millions of file entries** (e.g. Anna's Archive / bulk archiving workloads on a 1 GB RAM ARMv7 NAS).
 
-## Documentation
+> Looking for the original Transmission README? See [README.upstream.md](./README.upstream.md).
 
-[Transmission's documentation](docs/README.md) is currently out-of-date, but the team has recently begun a new project to update it and is looking for volunteers. If you're interested, please feel free to submit pull requests!
+---
 
-## Command line interface notes
+## Why This Fork Exists
 
-Transmission is fully supported in transmission-remote, the preferred cli client.
+Upstream Transmission assumes a typical desktop/seedbox workload (tens to a few hundred torrents) and keeps every torrent's full file list, file-to-piece map, and 20-byte SHA-1 piece hash array permanently resident in RAM — even for stopped, queued, or 0-peer torrents. It also serializes every file's full relative path, wanted flag, priority, and mtime into `.resume` files on every save.
 
-Three standalone tools to examine, create, and edit .torrent files exist: transmission-show, transmission-create, and transmission-edit, respectively.
+On a bulk archiving workload (**1,805 torrents / 3.56 million file entries**) on a **1 GB RAM ARMv7 Alpine Linux NAS**, stock `transmission-daemon 4.1.2` consumed **1.45 GB** of anonymous memory, wrote **452 MB** of `.resume` files, and took **5–7 minutes** to start.
 
-Prior to development of transmission-remote, the standalone client transmission-cli was created. Limited to a single torrent at a time, transmission-cli is deprecated and exists primarily to support older hardware dependent upon it. In almost all instances, transmission-remote should be used instead.
+This fork eliminates that overhead **without reducing peer limits, cache size, or breaking `.resume` / JSON-RPC compatibility**.
 
-Different distributions may choose to package any or all of these tools in one or more separate packages.
+---
 
-## Building
+## Measured Results
 
-Transmission has an Xcode project file (Transmission.xcodeproj) for building in Xcode.
+Benchmarked on a **Zyxel NAS542** (dual-core 1.2 GHz ARMv7, 1 GB RAM, Alpine Linux v3.24, 4× HDD RAID10) with **1,805 torrents** containing **3,557,748 file entries** (`303 MB` of `.torrent` files on disk):
 
-For a more detailed description, and dependencies, visit [How to Build Transmission](docs/Building-Transmission.md) in docs
+| Metric | Stock `4.1.2` | This Fork (`nas-memory-opt`) | Improvement |
+| :--- | :---: | :---: | :---: |
+| **`transmission-daemon` Total Memory (`RSS + Swap`)** | 1,451 MB | **218 MB** | **−85.0%** |
+| **`VmData`** | 1,453 MB | **214 MB** | **−85.3%** |
+| **`VmPeak`** | 1,517 MB | **376 MB** | **−75.2%** |
+| **`.resume` Directory Size on Disk** | 452.1 MB | **20.7 MB** | **−95.4%** |
+| **Shutdown Time (saving all 1,805 torrents)** | ~50–60 s | **16 s** | **−70%+** |
+| **Startup Time (all 1,805 loaded & RPC up)** | ~300–420 s | **139 s** | **~2.5–3× faster** |
 
-### Building a Transmission release from the command line
+---
 
+## What Changed
+
+All changes live in `libtransmission` on branch `nas-memory-opt`:
+
+### 1. On-Demand Piece SHA-1 Hashes (`pieces_`)
+* Piece SHA-1 hashes (20 bytes/piece, incompressible random bytes) are **only** needed during piece verification and active downloading.
+* `tr_torrent_metainfo::unload_pieces()` releases the `pieces_` vector back to the OS for **Stopped**, **Queued** (`DownloadWait` / `SeedWait`), **Seeding** (100% complete), and **0-peer idle Downloading** torrents (≥ 60s idle).
+* When a piece needs verification (`tr_ioTestPiece()`, `piece_hash()`, or `verify_torrent()`), a streaming `PiecesOnlyHandler` reloads only `info.pieces` directly from the `.torrent` file on disk under the session lock without parsing file lists.
+
+### 2. Lazy File-List & `tr_file_piece_map` Unloading
+* Unloads `tr_torrent_files::files_` and `tr_file_piece_map` (`file_bytes_`, `file_pieces_`, `edge_pieces_`) for **Stopped**, **Queued**, and **0-peer idle Seeding / Downloading** torrents (≥ 60s idle), while keeping lightweight summary fields (`file_count`, `total_size`, `name`, `info_hash`, `labels`, `download_dir`, `percentDone`, tracker list) resident.
+* Reloads transparently via a streaming `FilesOnlyHandler` (with identical duplicate-path validation to `MetainfoHandler`) on disk I/O, verification, file move/delete/rename, or RPC `torrent-get` requests that ask for per-file fields (`files`, `fileStats`, `wanted`, `priorities`, `primary-mime-type`).
+* Torrents with custom renamed paths (`has_custom_file_paths_`) stay resident so renames are never lost on reload.
+* If a `.torrent` file is missing or unreadable on reload, getters return safe empty/zero fallbacks and record a `TR_STAT_LOCAL_ERROR` instead of crashing.
+
+### 3. Compact `.resume` Serialization & Faster Startup
+* Omits `TR_KEY_files` when no files were renamed (`!has_custom_file_paths()`), `TR_KEY_dnd` when all files are wanted, `TR_KEY_priority` when all files are normal priority, and `TR_KEY_mtimes` when all mtimes are zero.
+* Prevents `.resume` saves from force-reloading unloaded file lists from disk.
+* Skips per-file `stat()` calls in `ResumeHelper::load_checked_pieces()` when `checked_pieces` is empty (`has_none()`), eliminating millions of redundant `stat()` syscalls on startup.
+
+---
+
+## Compatibility & Tradeoffs
+
+* **100% `.resume` & JSON-RPC compatible:** Stock Transmission 4.x already treats omitted `files`, `dnd`, `priority`, and `mtimes` keys in `.resume` files as defaults. You can switch between stock Transmission and this fork cleanly.
+* **Data integrity unchanged:** Every downloaded piece is still SHA-1 verified (`tr_ioTestPiece()` rejects pieces if piece-hash reload fails). Background verification refuses to unload `files_` or `pieces_` while active.
+* **Known tradeoffs:**
+  * **Edge-piece priority boost:** When all files in a torrent have `TR_PRI_NORMAL`, `piece_priority()` returns `TR_PRI_NORMAL` directly instead of reloading `fpm_` to boost the first/last piece of each file (media preview optimization).
+  * **RPC file-list queries:** Calling `torrent-get` with per-file fields (`files`, `fileStats`, etc.) for all torrents at once will temporarily reload their file lists until the next idle-unload pass. Lightweight fields (`name`, `hashString`, `labels`, `totalSize`, `percentDone`, `fileCount`) never trigger a reload.
+
+---
+
+## Building & Testing
+
+### Host Build + Unit Tests
 ```bash
-$ tar xf transmission-4.0.6.tar.xz
-$ cd transmission-4.0.6
-# Use -DCMAKE_BUILD_TYPE=RelWithDebInfo to build optimized binary with debug information. (preferred)
-# Use -DCMAKE_BUILD_TYPE=Release to build full optimized binary.
-$ cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
-$ cd build
-$ cmake --build .
-$ sudo cmake --install .
+cmake -S . -B build-host -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DENABLE_DAEMON=ON -DENABLE_CLI=ON -DENABLE_TESTS=ON \
+  -DENABLE_GTK=OFF -DENABLE_QT=OFF -DENABLE_MAC=OFF \
+  -DRUN_CLANG_TIDY=OFF
+
+cmake --build build-host -j$(nproc)
+ctest --test-dir build-host --output-on-failure -j$(nproc)
 ```
 
-### Building Transmission from the nightly builds
+Includes 6 new unit tests in `tests/libtransmission/torrent-metainfo-test.cc` covering piece-hash unload/reload, file-list unload/reload, verification after unload, renamed-file protection, duplicate-path rejection on reload, and missing `.torrent` safe fallbacks (**540/540 `ctest` tests passing**).
 
-Download a tarball from https://build.transmissionbt.com/job/trunk-linux/ and follow the steps from the previous section.
-
-If you're new to building programs from source code, this is typically easier than building from Git.
-
-### Building Transmission from Git (first time)
-
-```bash
-$ git clone --recurse-submodules https://github.com/transmission/transmission Transmission
-$ cd Transmission
-# Use -DCMAKE_BUILD_TYPE=RelWithDebInfo to build optimized binary with debug information. (preferred)
-# Use -DCMAKE_BUILD_TYPE=Release to build full optimized binary.
-$ cmake -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
-$ cd build
-$ cmake --build .
-$ sudo cmake --install .
-```
-
-### Building Transmission from Git (updating)
-
-```bash
-$ cd Transmission/build
-$ cmake --build . -t clean
-$ git submodule foreach --recursive git clean -xfd
-$ git pull --rebase --prune
-$ git submodule update --init --recursive
-$ cmake --build .
-$ sudo cmake --install .
-```
-
-## Contributing
-
-### Code Style
-
-You would want to setup your editor to make use of the .clang-format file located in the root of this repository and the eslint/prettier rules in web/package.json.
-
-If for some reason you are unwilling or unable to do so, there is a shell script which you can use: `./code_style.sh`
-
-### Translations
-
-See [language translations](docs/Translating.md).
-
-## Sponsors
-
-<table>
- <tbody>
-  <tr>
-   <td align="center"><img alt="[MacStadium]" src="https://uploads-ssl.webflow.com/5ac3c046c82724970fc60918/5c019d917bba312af7553b49_MacStadium-developerlogo.png" height="30"/></td>
-   <td>macOS CI builds are running on a M1 Mac Mini provided by <a href="https://www.macstadium.com/company/opensource">MacStadium</a></td>
-  </tr>
-  <tr>
-   <td align="center"><img alt="[SignPath]" src="https://avatars.githubusercontent.com/u/34448643" height="30"/></td>
-   <td>Free code signing on Windows provided by <a href="https://signpath.io/?utm_source=foundation&utm_medium=github&utm_campaign=transmission">SignPath.io</a>, certificate by <a href="https://signpath.org/?utm_source=foundation&utm_medium=github&utm_campaign=transmission">SignPath Foundation</a></td>
-  </tr>
- </tbody>
-</table>
+### License
+Same as upstream Transmission: GNU GPL v2 / v3 (see [COPYING](./COPYING) and [README.upstream.md](./README.upstream.md)).
