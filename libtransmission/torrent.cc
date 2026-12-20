@@ -670,13 +670,12 @@ void tr_torrent::start_in_session_thread()
     auto const lock = unique_lock();
 
     // We are after `torrentStart` and before announcing to trackers/peers,
-    // so now is the best time to create wanted empty files.
-    ensure_files_loaded();
-    if (!is_done())
+    // so now is the best time to create wanted empty files (when files are loaded).
+    // Piece hashes are loaded lazily when a piece is actually verified.
+    if (metainfo_.files_loaded())
     {
-        ensure_pieces_loaded();
+        create_empty_files();
     }
-    create_empty_files();
 
     recheck_completeness();
     set_is_queued(false);
@@ -1059,7 +1058,16 @@ void tr_torrent::init(tr_ctor const& ctor)
         date_done_ = now_sec;
     }
 
-    maybe_unload_inactive(now_sec);
+    // Always release piece hashes on init (loaded lazily on verify/piece completion).
+    // Only unload files immediately if the torrent is staying stopped/queued (not about to start).
+    if (should_unload_pieces(now_sec))
+    {
+        unload_pieces();
+    }
+    if ((!start_when_stable_ || is_queued_) && should_unload_files(now_sec))
+    {
+        unload_files();
+    }
 }
 
 void tr_torrent::set_metainfo(tr_torrent_metainfo tm)
@@ -2348,7 +2356,7 @@ void tr_torrent::unload_files() noexcept
     }
 }
 
-bool tr_torrent::should_unload_pieces() const noexcept
+bool tr_torrent::should_unload_pieces(time_t const now) const noexcept
 {
     if (!has_metainfo() || verify_state_ != VerifyState::None)
     {
@@ -2356,8 +2364,25 @@ bool tr_torrent::should_unload_pieces() const noexcept
     }
 
     auto const act = activity();
-    return act == TR_STATUS_STOPPED || act == TR_STATUS_DOWNLOAD_WAIT || act == TR_STATUS_SEED_WAIT ||
-        (act == TR_STATUS_SEED && is_seed());
+    if (act == TR_STATUS_STOPPED || act == TR_STATUS_DOWNLOAD_WAIT || act == TR_STATUS_SEED_WAIT ||
+        (act == TR_STATUS_SEED && is_seed()))
+    {
+        return true;
+    }
+
+    if (act == TR_STATUS_DOWNLOAD)
+    {
+        auto const peer_count = swarm != nullptr ? tr_swarmGetStats(swarm).peer_count : 0U;
+        if (peer_count == 0U)
+        {
+            if (auto const idle = idle_seconds(now); idle && *idle >= IdleFileUnloadSeconds)
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 bool tr_torrent::should_unload_files(time_t const now) const noexcept
@@ -2373,7 +2398,7 @@ bool tr_torrent::should_unload_files(time_t const now) const noexcept
         return true;
     }
 
-    if (act == TR_STATUS_SEED)
+    if (act == TR_STATUS_SEED || act == TR_STATUS_DOWNLOAD)
     {
         auto const peer_count = swarm != nullptr ? tr_swarmGetStats(swarm).peer_count : 0U;
         if (peer_count == 0U)
@@ -2390,7 +2415,7 @@ bool tr_torrent::should_unload_files(time_t const now) const noexcept
 
 void tr_torrent::maybe_unload_inactive(time_t const now) noexcept
 {
-    if (should_unload_pieces())
+    if (should_unload_pieces(now))
     {
         unload_pieces();
     }

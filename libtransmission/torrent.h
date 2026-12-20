@@ -512,7 +512,7 @@ struct tr_torrent
     bool ensure_files_loaded() const;
     void unload_pieces() noexcept;
     void unload_files() noexcept;
-    [[nodiscard]] bool should_unload_pieces() const noexcept;
+    [[nodiscard]] bool should_unload_pieces(time_t now = tr_time()) const noexcept;
     [[nodiscard]] bool should_unload_files(time_t now) const noexcept;
     void maybe_unload_inactive(time_t now = tr_time()) noexcept;
     [[nodiscard]] bool pieces_loaded() const noexcept
@@ -1483,7 +1483,7 @@ private:
     // when true, file list must stay resident in memory so renames are not lost on reload.
     bool has_custom_file_paths_ = false;
 
-    static constexpr time_t IdleFileUnloadSeconds = 5 * 60;
+    static constexpr time_t IdleFileUnloadSeconds = 60;
 };
 
 // ---
